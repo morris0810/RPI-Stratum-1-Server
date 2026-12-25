@@ -32,16 +32,16 @@ This repo captures the exact setup that produced stable **nanosecond‑level** P
 
 ## Hardware
 
-* Raspberry Pi **3B** (Pi 4/5 also fine)
+* Raspberry Pi **3B or above, or simlar decvice**
 * microSD card (≥ 8GB)
-* **GPS receiver** (“GPS puck”) capable of NMEA sentences; **PPS** output **recommended**
+* **GPS receiver** (“GPS puck”) capable of NMEA sentences; **PPS** output **highly recommended**
 
   * Option A (common): USB GPS puck that exposes NMEA (/dev/ttyACM0 or /dev/ttyUSB0). Some pucks also expose PPS via kernel line discipline; others **do not**.
   * Option B (robust): GNSS HAT or module wired to Pi’s GPIO (NMEA on UART + **PPS on a GPIO pin**).
-* Outdoor‑friendly GPS antenna placement or puck with clear sky view (window sill often OK)
-* Ethernet to your LAN switch (low jitter; do **not** rely on Wi‑Fi)
+* Outdoor‑friendly GPS antenna placement or puck with clear sky view (a window is often OK)
+* Ethernet to your LAN switch (low jitter; do not rely on Wi‑Fi)
 
-> **Tip:** If your puck does **not** provide PPS via USB (many don’t), use a GNSS HAT/module and wire PPS to a GPIO pin (e.g., GPIO 18 / pin 12). PPS is what enables sub‑microsecond performance.
+> **Tip:** If your puck does **not** provide PPS via USB (many don’t, and I learned this the hard way when trying to hack a Garmin a high quality antenna), use a GNSS HAT/module and wire PPS to a GPIO pin (e.g., GPIO 18 / pin 12). PPS is what enables sub‑microsecond performance.
 
 ---
 
@@ -290,7 +290,7 @@ Reboot and verify `wlan0` is down.
 
 ## OPNsense as an NTP client
 
-OPNsense uses **ntpd** (not chrony). It will happily sync from your Pi.
+OPNsense uses **ntpd** (not chrony). It will (... or at least should) easily sync from your Pi.
 
 1. **System → Settings → General → Network Time** *(or)* **Services → Network Time**
 2. **General** tab:

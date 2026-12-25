@@ -1,4 +1,4 @@
-# Raspberry Pi GPS‑PPS Stratum‑1 Time Server (Chrony) + OPNsense & TrueNAS Clients
+# Raspberry Pi GPS‑PPS Stratum1 Time Server (Chrony) + OPNsense & TrueNAS Clients
 
 > A reproducible, end‑to‑end guide to build a home/SMB stratum‑1 time server with a Raspberry Pi and GPS‑PPS, and use it as the authoritative NTP source for OPNsense and TrueNAS SCALE.
 

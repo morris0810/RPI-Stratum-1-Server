@@ -1,465 +1,224 @@
-# Raspberry Pi GPS‑PPS Stratum1 Time Server (Chrony) + OPNsense & TrueNAS Clients
+# Raspberry Pi Stratum 1 time server with GPS and PPS
 
-> A reproducible, end‑to‑end guide to build a home/SMB stratum‑1 time server with a Raspberry Pi and GPS‑PPS, and use it as the authoritative NTP source for OPNsense and TrueNAS SCALE.
+Build a local NTP server with a Raspberry Pi, a satellite receiver, gpsd and chrony. The receiver sends the date and time over a serial connection. A separate pulse per second (PPS) marks the second boundary. gpsd pairs them and sends timestamped pulses to chrony.
 
-This repo captures the exact setup that produced stable **nanosecond‑level** PPS offsets and clean synchronization across the network.
+When chrony selects PPS, the Pi serves **Stratum 1** time. An OPNsense firewall or TrueNAS SCALE system that selects the Pi normally reports **Stratum 2**. Stratum describes the source hierarchy. A small offset on the Pi alone cannot establish the accuracy of a clock elsewhere on the network.
 
-* Hostnames used in examples:
-
-  * **gps** > Raspberry Pi 3B running *chrony* + *gpsd* (Ethernet static IP **192.168.2.2**; Wi‑Fi disabled)
-  * **opnsense** > firewall/router running *ntpd* (client of the Pi)
-  * **truenas** > TrueNAS SCALE (client of the Pi, chrony backend)
-
----
-
-## Contents
-
-* [Hardware](#hardware)
-* [Wiring & Environment](#wiring--environment)
-* [Raspberry Pi OS Setup](#raspberry-pi-os-setup)
-* [GPSD & PPS](#gpsd--pps)
-* [Chrony configuration (Pi)](#chrony-configuration-pi)
-* [Network & Security](#network--security)
-* [Disable Wi‑Fi on the Pi](#disable-wi-fi-on-the-pi)
-* [OPNsense as an NTP client](#opnsense-as-an-ntp-client)
-* [TrueNAS SCALE as an NTP client](#truenas-scale-as-an-ntp-client)
-* [Validation](#validation)
-* [Troubleshooting](#troubleshooting)
-* [Data collection scripts (CSV + plots)](#data-collection-scripts-csv--plots)
-* [Why NTS?](#why-nts)
-
----
+[Hardware](#hardware) · [Wiring](#wiring--environment) · [Pi setup](#raspberry-pi-os-setup) · [gpsd](#gpsd--pps) · [chrony](#chrony-configuration-pi) · [Network](#network--security) · [OPNsense](#opnsense-as-an-ntp-client) · [TrueNAS](#truenas-scale-as-an-ntp-client) · [Validation](#validation) · [Troubleshooting](#troubleshooting) · [Plots](#data-collection-scripts-csv--plots) · [NTS](#why-nts)
 
 ## Hardware
 
-* Raspberry Pi **3B or above, or simlar decvice**
-* microSD card (≥ 8GB)
-* **GPS receiver** (“GPS puck”) capable of NMEA sentences; **PPS** output **highly recommended**
+The reference build uses a **Raspberry Pi 3 Model B**, UART serial data and a dedicated GPIO pulse input. Before buying a receiver, check its pinout for **both** a serial transmit pin and a usable PPS output. A satellite fix or a blinking LED alone cannot confirm that the Pi receives pulses.
 
-  * Option A (common): USB GPS puck that exposes NMEA (/dev/ttyACM0 or /dev/ttyUSB0). Some pucks also expose PPS via kernel line discipline; others **do not**.
-  * Option B (robust): GNSS HAT or module wired to Pi’s GPIO (NMEA on UART + **PPS on a GPIO pin**).
-* Outdoor‑friendly GPS antenna placement or puck with clear sky view (a window is often OK)
-* Ethernet to your LAN switch (low jitter; do not rely on Wi‑Fi)
+| Part | What to check |
+| --- | --- |
+| Raspberry Pi | A Pi 3 Model B with Ethernet and a 40-pin header. On another model, check the UART mapping and PPS overlay before wiring. |
+| Power and storage | A regulated supply suitable for the Pi and receiver, and a microSD card large enough for Raspberry Pi OS Lite and logs. |
+| GPS or GNSS receiver | A module or HAT that provides UTC time messages such as NMEA over UART and a pulse output labelled PPS, 1PPS or a configurable TIMEPULSE. Check the pulse polarity and its behaviour before satellite lock. |
+| Antenna | An integrated antenna or a compatible external antenna. Check the receiver’s active antenna power requirements and choose a position with a clear view of the sky. |
+| Connections | Short signal leads and a common ground for a breakout module, or a compatible HAT. Use Ethernet for the time server. |
 
-> **Tip:** If your puck does **not** provide PPS via USB (many don’t, and I learned this the hard way when trying to hack a Garmin a high quality antenna), use a GNSS HAT/module and wire PPS to a GPIO pin (e.g., GPIO 18 / pin 12). PPS is what enables sub‑microsecond performance.
+The two signal paths meet in gpsd.
 
----
+```text
+Receiver TX  ── UART ──► /dev/serial0 ─┐
+                                       ├─► gpsd ──► chrony PPS socket ──► chronyd ──► NTP clients
+Receiver PPS ── GPIO ──► /dev/pps0 ────┘
+```
+
+**Already have a USB receiver?** Check whether its driver exposes both a serial device and a working PPS source. If it exposes serial time only, look for a separate 3.3 V compatible pulse output or choose a receiver with accessible PPS. The steps below use UART and GPIO. A USB serial device with its own working PPS source needs its actual device paths and can skip the GPIO overlay.
 
 ## Wiring & Environment
 
-### If using **GPIO PPS** (recommended)
+Power down and disconnect the Pi before wiring. Follow the receiver’s datasheet for its supply voltage and current. **Pi GPIO inputs use 3.3 V logic. Applying 5 V or RS-232 levels directly can damage the Pi.** Use an appropriate interface if the voltages differ. For a HAT, check its fixed pin assignments before adding any jumper wires. [Raspberry Pi GPIO reference](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html)
 
-* Power GNSS module from 3.3V (pin 1) and GND (pin 6)
-* GNSS TX → Pi RX (GPIO 15 / pin 10)
-* GNSS RX → Pi TX (GPIO 14 / pin 8) (optional if you only need one‑way NMEA)
-* **PPS → GPIO 18 (pin 12)** (default mapping used below)
+| Receiver connection | Pi signal (BCM) | Physical header pin | Purpose |
+| --- | --- | ---: | --- |
+| GND | Ground | 6 | Shared reference |
+| TX | GPIO 15 (RXD) | 10 | UTC messages from receiver to Pi |
+| PPS | GPIO 18 | 12 | Pulse into the Pi for the example below |
+| RX (optional) | GPIO 14 (TXD) | 8 | Commands from the Pi if the receiver requires configuration |
 
-> **Voltage caution:** Ensure the GNSS module’s logic levels are **3.3V** compatible before wiring to the Pi.
-
-### Physical placement
-
-* Place the puck/module close to a window or outdoors
-* Avoid long USB cables with questionable shielding
-* Keep away from noisy PSUs, switching supplies, and big RF emitters
-
----
+GPIO 18 is an **example**. If the board routes PPS to another pin, use its BCM number in `gpiopin`. Keep the signal wires short and the antenna away from electrically noisy equipment. [40-pin header map](https://pip-assets.raspberrypi.com/categories/685-app-notes-guides-whitepapers/documents/RP-006553-WP-2-A%20history%20of%20GPIO%20usage%20on%20Raspberry%20Pi%20devices%2C%20and%20current%20best%20practices.pdf#page=6)
 
 ## Raspberry Pi OS Setup
 
-Assumes Raspberry Pi OS (Debian‑based). Update and install dependencies:
+These instructions assume Raspberry Pi OS Lite based on Debian Bookworm and a dedicated time server. Reserve a stable Ethernet address for the Pi. Throughout this guide, `192.0.2.10` and `192.0.2.0/24` are documentation examples. Replace them with the Pi’s address and the smallest client range you intend to serve.
 
 ```bash
-sudo apt update && sudo apt full-upgrade -y
-sudo apt install -y chrony gpsd gpsd-tools pps-tools gawk gnuplot
+sudo apt update
+sudo apt install chrony gpsd gpsd-tools pps-tools
+sudo raspi-config
 ```
 
-Set a **static DHCP reservation** for the Pi’s MAC in your router/DHCP server (recommended), or set a static IP on the Pi if you prefer.
-
-Set the timezone to UTC (recommended for time servers):
-
-```bash
-sudo timedatectl set-timezone UTC
-```
-
----
+In the serial port settings, disable the serial login shell and enable the serial hardware. This frees the UART for the receiver. On the Pi 3, `/dev/serial0` identifies the primary UART. Check the [Raspberry Pi UART guide](https://www.raspberrypi.com/documentation/computers/configuration.html#configure-uarts) for other boards.
 
 ## GPSD & PPS
 
-### 1) Enable UART / PPS overlays (if using GPIO PPS)
+### 1. Check the kernel pulse input
 
-Edit `/boot/firmware/config.txt` (on older images: `/boot/config.txt`) and append:
+Edit `/boot/firmware/config.txt` (`/boot/config.txt` on older images). In the section that applies to your board, check these settings and avoid duplicate entries.
 
 ```ini
-# Free the PL011 UART on Pi 3 (if using on-board UART for NMEA)
-dtoverlay=pi3-disable-bt
 enable_uart=1
-
-# PPS on GPIO 18 (pin 12) — change gpiopin if you wired differently
 dtoverlay=pps-gpio,gpiopin=18
 ```
 
-Reboot to apply overlays:
+Reboot once when ready. The overlay uses the BCM pin number from the wiring table. [Raspberry Pi overlay reference](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README)
 
 ```bash
-sudo reboot
+ls -l /dev/serial0 /dev/pps*
+cat /sys/class/pps/pps0/name
+sudo ppstest /dev/pps0
 ```
 
-After reboot, verify PPS device exists:
+Watch several consecutive `assert` timestamps. Once the receiver has a valid time fix, the sequence should advance once per second. Press Ctrl+C to stop. If multiple PPS devices exist, identify the correct device and substitute its number in both gpsd and chrony.
 
-```bash
-ls -l /dev/pps*
-sudo dmesg | grep -i pps
-```
+### 2. Give gpsd both inputs
 
-You should see `/dev/pps0` and kernel messages about PPS.
-
-### 2) Configure gpsd
-
-Edit `/etc/default/gpsd`:
-
-```bash
-sudo nano /etc/default/gpsd
-```
-
-Set values (adjust device path to your GPS):
+On a fresh installation, set these values in `/etc/default/gpsd`. Preserve other package settings. The `-n` option keeps gpsd reading the receiver when no interactive monitor is open.
 
 ```ini
-START_DAEMON="true"
-USBAUTO="true"
-DEVICES="/dev/ttyACM0"   # or /dev/ttyUSB0 or /dev/ttyAMA0 for UART
-GPSD_OPTIONS="-n"         # push data to clients without waiting
+DEVICES="/dev/serial0 /dev/pps0"
+GPSD_OPTIONS="-n"
 ```
 
-Enable and start services:
-
-```bash
-sudo systemctl enable --now gpsd
-sudo systemctl status gpsd --no-pager
-```
-
-Quick sanity checks:
-
-```bash
-# Text mode monitor
-cgps -s
-# or
-gpsmon
-```
-
-You should see satellites and time. It may take several minutes for first fix.
-
-> **Using PPS via USB?** On some USB serial adapters, you must attach the PPS line discipline to the serial port:
->
-> ```bash
-> sudo apt install -y setserial
-> sudo ldattach 18 /dev/ttyUSB0   # replace with your actual serial device
-> ```
->
-> Check for `/dev/pps0` again after attaching.
-
----
+The next step starts chrony before gpsd so that the PPS socket exists when gpsd looks for it. Once both services are running, use `cgps -s` locally to confirm a valid fix and plausible UTC date and time. First acquisition can take several minutes. GPS diagnostics can reveal the antenna location. Redact coordinates, receiver identifiers and host details before sharing output.
 
 ## Chrony configuration (Pi)
 
-Edit `/etc/chrony/chrony.conf` to use GPSD (NMEA) + PPS and serve your LAN. Below is a **known‑good** baseline:
+Back up your configuration first. Edit `/etc/chrony/chrony.conf` and retain the distribution’s drift file, clock discipline and other package defaults. Review any existing `refclock` lines and included files. Use a single source for this pulse input.
 
 ```conf
-# =====================
-# Chrony – gps + pps
-# =====================
+# gpsd sends UTC-labelled pulses to this socket, created by chronyd.
+refclock SOCK /run/chrony.pps0.sock refid PPS prefer poll 4
 
-# Use NMEA from gpsd via shared memory (SHM 0)
-refclock SHM 0 offset 0.5 delay 0.2 refid NMEA
-
-# Use kernel PPS device and lock it to NMEA
-refclock PPS /dev/pps0 refid PPS lock NMEA prefer
-
-# Step the clock on boot if the offset is large
-makestep 1.0 3
-
-# Allow kernel to sync RTC on clean shutdown
-rtcsync
-
-# Drift file
-driftfile /var/lib/chrony/chrony.drift
-
-# Log files (optional)
-logdir /var/log/chrony
-
-# Serve NTP to your LAN (replace with your subnet)
-allow 192.168.2.0/24
-
-# Command socket
-bindcmdaddress 127.0.0.1
-cmdport 323
-cmdallow 127.0.0.1
-
-# =====================
-# Optional: NTS upstream (authenticated NTP)
-# Some networks filter pool NTP; using NTS with well-known providers can help.
-# NTS-KE over TCP/4460; timing still uses UDP/123.
-# =====================
-server time.cloudflare.com iburst nts
-server nts.netnod.se iburst nts
+# Replace this documentation subnet with your authorised clients.
+allow 192.0.2.0/24
 ```
 
-Restart chrony and gpsd:
+The socket basename follows the PPS device, so `/dev/pps1` uses `/run/chrony.pps1.sock`. This example assumes gpsd can supply complete timestamps there. Check the actual path and privileges on your distribution. Avoid copying a fixed NMEA offset from another receiver. Serial latency can change even while the physical pulses stay regular. [GPSD time service guide](https://gpsd.gitlab.io/gpsd/gpsd-time-service-howto.html) · [chrony reference clocks](https://chrony-project.org/doc/4.3/chrony.conf.html#refclock)
+
+For an independent time check, see [Why NTS?](#why-nts). Review the configured network sources before relying on the Pi.
+
+Check syntax, then apply these changes during setup or a maintenance window. Restarting the services briefly interrupts time service.
 
 ```bash
-sudo systemctl restart gpsd chrony
-sudo systemctl enable chrony
+sudo chronyd -p -f /etc/chrony/chrony.conf >/dev/null &&
+  sudo systemctl enable chrony.service gpsd.service &&
+  sudo systemctl restart chrony.service &&
+  sudo test -S /run/chrony.pps0.sock &&
+  sudo systemctl restart gpsd.service
 ```
 
-Validate on the Pi:
-
-```bash
-# Sources (expect PPS selected `#*` and NMEA `#x`/`#?`)
-sudo chronyc sources -v
-
-# Tracking (Stratum 1, refid PPS, tiny offsets/skew)
-sudo chronyc tracking
-
-# Auth status of NTS upstream (optional)
-sudo chronyc -N authdata
-```
-
-Sample healthy output (PPS in control):
-
-```
-MS Name/IP address         Stratum Poll Reach LastRx Last sample
-===============================================================================
-#x NMEA                          0   4   377     8   +126ms[ +126ms] +/-  102ms
-#* PPS                           0   4   377    10   +124ns[ +213ns] +/- 5256us
-^- nts.netnod.se                 1  10   377    76   -591us[ -591us] +/-   24ms
-```
-
-> **Rule of thumb:** NMEA has tens–hundreds of ms noise. PPS should be **selected** and show **µs→ns** offsets.
-
----
+If the sequence stops, resolve the failing step before continuing. Use `systemctl show gpsd.service -p After` to inspect startup dependencies. Check service ordering again after the next normal boot. A manual restart alone cannot verify cold-start recovery.
 
 ## Network & Security
 
-Open the Pi’s firewall (UFW example) to allow NTP from your LAN:
+Allow **UDP 123** to the Pi only from approved clients. The `allow` directive controls which clients chrony serves. Apply matching limits to any host or network firewall. Keep NTP access private and restrict administration to a trusted management path.
+
+On a Pi already using UFW, review the intended rule with a dry run first. Substitute your client range before running the commands.
 
 ```bash
-sudo apt install -y ufw
-sudo ufw allow proto udp from 192.168.2.0/24 to any port 123
-sudo ufw enable
-sudo ufw status
+sudo ufw status verbose
+sudo ufw --dry-run allow proto udp from 192.0.2.0/24 to any port 123
 ```
 
-**SSH hardening (key‑based):**
+If the preview is correct, apply the rule by removing `--dry-run`. Before enabling a firewall or changing SSH authentication remotely, verify a separate working administration session and recovery path. Use SSH keys and check a new login before disabling password access.
 
-```bash
-# On your admin workstation
-ssh-keygen -t ed25519 -C "pi-time-admin"
-ssh-copy-id pi@192.168.2.2
+## Disable Wi-Fi on the Pi
 
-# On the Pi
-sudo nano /etc/ssh/sshd_config
-# Ensure:
-#   PubkeyAuthentication yes
-#   PasswordAuthentication no
-#   PermitRootLogin prohibit-password (or no)
-
-sudo systemctl reload ssh
-```
-
----
-
-## Disable Wi‑Fi on the Pi
-
-For a time server, use **wired Ethernet** only.
-
-**Option A – Device tree overlay:** add to `/boot/firmware/config.txt`:
+This step is optional. Verify Ethernet connectivity and administrative access first. To disable the built-in Wi-Fi radio on a supported Pi, add this line to the applicable section of `config.txt` and verify the result with `ip -br link` after the next reboot.
 
 ```ini
 dtoverlay=disable-wifi
 ```
 
-**Option B – Systemd:**
-
-```bash
-sudo rfkill block wifi
-sudo systemctl disable --now wpa_supplicant
-```
-
-Reboot and verify `wlan0` is down.
-
----
-
 ## OPNsense as an NTP client
 
-OPNsense uses **ntpd** (not chrony). It will (... or at least should) easily sync from your Pi.
+1. Open **Services → Network Time → General** and add the Pi’s Ethernet address to the time servers.
+2. Enable **IBurst** and optionally **Prefer**. Retain independent upstreams if required by your availability policy.
+3. Select the interfaces that should serve time to downstream clients. Save and apply.
 
-1. **System → Settings → General → Network Time** *(or)* **Services → Network Time**
-2. **General** tab:
-
-   * **Time servers**: add your Pi’s **Ethernet IP** (e.g., `192.168.2.2`)
-   * Tick **IBurst**
-   * Optionally tick **Prefer**
-   * **Interfaces**: bind to LAN / required interfaces
-   * Leave access‑restriction defaults unless you know you need custom rules
-3. Save & Apply.
-
-Verify on OPNsense shell:
-
-```sh
-sockstat -4 -l | grep ':123'
-ntpq -pn
-cat /var/etc/ntpd.conf
-```
-
-Expected `ntpq -pn` (Pi as upstream):
-
-```
-     remote           refid      st t when poll reach   delay   offset  jitter
-==============================================================================
-*192.168.2.2    .PPS.            1 u   56   64  377    1.156   +0.047   0.031
-```
-
-> **Note:** If you do not have a physical PPS wired into the firewall box, **do not** enable local PPS/refclock on OPNsense. Just point it at the Pi.
-
----
+Run `ntpq -pn` on the firewall. An asterisk beside the Pi indicates selection. The `st` column describes the upstream Pi. Check `ntpq -c rv` for the firewall’s own stratum and reference time. Configure the GPS hardware on the Pi only. [OPNsense Network Time](https://docs.opnsense.org/manual/ntpd.html)
 
 ## TrueNAS SCALE as an NTP client
 
-Newer TrueNAS SCALE uses **chrony** under the hood.
+In the TrueNAS **NTP Servers** settings, add the Pi’s Ethernet address. Enable **IBurst** and optionally **Prefer**. Save through the management UI so that generated configuration remains consistent. Menu locations vary by release.
 
-* **System Settings → General → NTP Servers → Add**
-
-  * **Address**: `192.168.2.2`
-  * Tick **IBurst** and **Prefer**
-  * Leave Min/Max Poll defaults (6/10) unless you have a reason to change
-* Save, then check via shell:
+On releases using chrony, check the selected source and the NAS clock independently.
 
 ```bash
-systemctl status chrony --no-pager
-chronyc sources -v
+chronyc -n sources -v
 chronyc tracking
+chronyc ntpdata 192.0.2.10
 ```
 
-If you want TrueNAS to consider one source sufficient, set in `/etc/chrony/chrony.conf` (persist carefully):
-
-```
-minsources 1
-```
-
-> GUI updates may regenerate config. Prefer GUI when possible.
-
----
+If the NAS uses an OPNsense firewall as its upstream instead, expect one additional stratum in that chain.
 
 ## Validation
 
-On the **Pi**:
+Check each stage in order. A GPS fix, a working pulse and a selected time source are separate observations.
 
-```bash
-chronyc tracking
-chronyc sources -v
-```
+| Check | Expected result |
+| --- | --- |
+| `cgps -s` | A valid fix and correct UTC date and time |
+| `sudo ppstest /dev/pps0` | Increasing pulse sequence at one-second intervals |
+| `chronyc -n sources -v` on the Pi | `#* PPS` with fresh samples. Reach `377` means the last eight polls succeeded. |
+| `chronyc tracking` on the Pi | PPS as reference, Stratum 1, normal leap status and a reference time that advances between polls |
+| `ntpq -pn` or `chronyc -n sources -v` on a direct client | The Pi is selected and advertises Stratum 1. The client’s own clock normally reports Stratum 2. |
 
-Look for:
-
-* `Stratum : 1` and `Reference ID : PPS`
-* Offsets in tens of ns to low µs
-* Stable `Skew` ≪ 1 ppm after some hours
-
-From a **client** (e.g., TrueNAS):
-
-```bash
-chronyc -N -n ntpdata 192.168.2.2
-```
-
-Check that the server advertises `Stratum : 1`, normal leap status, and small offset.
-
-From **any Linux client**:
-
-```bash
-sudo tcpdump -ni any 'udp port 123 and host 192.168.2.2' -vv -c 4
-```
-
-You should see clean client/server exchanges.
-
----
+Compare the time with an independent trusted source to catch a whole-second error. Repeat after the receiver has settled and again following a normal reboot. [Understanding chronyc output](https://chrony-project.org/doc/4.3/chronyc.html)
 
 ## Troubleshooting
 
-* **No `/dev/pps0`**
-
-  * If using GPIO: confirm `dtoverlay=pps-gpio,gpiopin=18` and reboot
-  * If using USB: the device may not expose PPS; try a GNSS HAT with GPIO PPS
-  * Try `sudo ldattach 18 /dev/ttyACM0` (replace device) and re‑check
-
-* **`chronyc sources` never selects PPS**
-
-  * Ensure `refclock PPS /dev/pps0 lock NMEA prefer` **and** `refclock SHM 0 ... refid NMEA`
-  * Let it run for 10–20 minutes to stabilize
-
-* **Clients can’t query the Pi (no response on UDP/123)**
-
-  * `ufw status` → ensure LAN is allowed to 123/udp
-  * `ss -lunp | grep ':123 '` on the Pi → ensure chronyd is listening on 0.0.0.0:123
-
-* **ISP/network filters NTP (UDP 123)**
-
-  * NTS uses TCP/4460 for key exchange **but still uses UDP/123** for timing
-  * If pools are blocked but specific NTS servers are allowed, configure `server ... nts` lines to permitted providers
-  * Worst case: rely solely on GPS‑PPS (works fine for LAN clients; just no external cross‑check)
-
-* **OPNsense `restrict` syntax errors**
-
-  * ntpd **does not** accept CIDR on `restrict` lines. Use mask form:
-
-    * ✅ `restrict 192.168.2.0 mask 255.255.255.0 nomodify notrap`
-    * ❌ `restrict 192.168.2.0/24 ...`
-
-* **High jitter on Wi‑Fi**
-
-  * Don’t. Use Ethernet. Disable Wi‑Fi on the Pi.
-
----
+| Symptom | Check next |
+| --- | --- |
+| Serial device missing or silent | Confirm the UART mapping, serial console setting, common ground, receiver TX to Pi RX and compatible baud rate. |
+| No PPS device | Check the overlay, BCM pin number and active boot configuration. A USB serial port alone does not confirm PPS support. |
+| PPS device exists but no pulses arrive | Check receiver lock, timing output configuration, polarity, wiring and logic levels. |
+| Pulses continue but chrony shows `#?` | Verify the UTC fix, both gpsd device paths and the SOCK path. Check `systemctl status chrony gpsd` and `journalctl -u chrony -u gpsd -b` locally. If chrony recreated its socket, restart gpsd after the socket exists. |
+| A source shows `x` | Chrony considers it inconsistent with other sources. Check the UTC second, source offsets and independent references before trusting it. |
+| Clients time out | Check the route, return path, chrony access list, UDP 123 firewall rules and `sudo ss -lunp` on the Pi. |
+| NTS has cookies but no valid samples | Check the negotiated time server and UDP port, then confirm that authenticated replies increase. |
 
 ## Data collection scripts (CSV + plots)
 
-This repo includes a simple set of scripts to log chrony metrics and plot stability over time.
+The following examples are inline. Save them under `scripts/` in your working directory. Keep the resulting `data/` directory private because source reports may contain network identifiers.
+
+```bash
+mkdir -p scripts
+```
 
 ### `scripts/collect.sh`
 
 ```bash
 #!/usr/bin/env bash
-# Collect chrony stats into CSV files under ./data
-# Run via cron (e.g., every minute) or a systemd timer.
 set -euo pipefail
-
-DIR="$(dirname "$0")/.."
-DATA="$DIR/data"
-mkdir -p "$DATA"
-TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-# tracking.csv: timestamp, last_offset, rms_offset, freq, skew, root_delay, root_dispersion
-chronyc tracking | awk -v ts="$TS" '
-  BEGIN{lo=ro=f=freq=sk=rd=rdp=""}
-  /Last offset/{lo=$3}
-  /RMS offset/{ro=$3}
-  /Frequency/{freq=$3}
-  /Skew/{sk=$3}
-  /Root delay/{rd=$4}
-  /Root dispersion/{rdp=$4}
-  END{print ts "," lo "," ro "," freq "," sk "," rd "," rdp}
-' >> "$DATA/tracking.csv"
-
-# sourcestats.csv: timestamp + each source line
-chronyc sourcestats -v | awk -v ts="$TS" 'BEGIN{p=0}
-  /^Name/ {p=1; next}
-  p && NF>0 {gsub(/\r/, ""); print ts "," $0}
-' >> "$DATA/sourcestats.csv"
-
-# sources.csv: timestamp + raw sources table (useful for reach/poll)
-chronyc sources -v | awk -v ts="$TS" 'BEGIN{p=0}
-  /^MS / {p=1; next}
-  p && NF>0 {gsub(/\r/, ""); print ts "," $0}
-' >> "$DATA/sources.csv"
+umask 077
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+mkdir -p data
+ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+chronyc tracking | awk -v ts="$ts" '
+  /^Last offset/     { last = $4 }
+  /^RMS offset/      { rms = $4 }
+  /^Frequency/       { freq = ($5 == "slow" ? -1 : 1) * $3 }
+  /^Skew/            { skew = $3 }
+  /^Root delay/      { delay = $4 }
+  /^Root dispersion/ { dispersion = $4 }
+  END {
+    if (last == "" || rms == "" || freq == "" || skew == "" ||
+        delay == "" || dispersion == "") exit 1
+    print ts "," last "," rms "," freq "," skew "," delay "," dispersion
+  }
+' >> data/tracking.csv
+for report in sources sourcestats; do
+  chronyc -c "$report" | awk -v ts="$ts" '{print ts "," $0}' >> "data/$report.csv"
+done
 ```
+
+The tracking columns are UTC sample time, last offset (s), RMS offset (s), frequency (ppm, positive for fast), skew (ppm), root delay (s) and root dispersion (s). Collect several samples at different times before plotting.
 
 ### `scripts/plot_offset.gp` (gnuplot)
 
@@ -469,66 +228,46 @@ set xdata time
 set timefmt "%Y-%m-%dT%H:%M:%SZ"
 set format x "%H:%M\n%m-%d"
 set grid
-set title "Chrony Last Offset"
-set xlabel "UTC time"
-set ylabel "seconds"
-plot "data/tracking.csv" using 1:2 with lines title "last_offset"
+set title "Chrony last offset"
+set xlabel "UTC"
+set ylabel "Offset (seconds)"
+set terminal pngcairo size 1200,600
+set output "data/offset.png"
+plot "data/tracking.csv" using 1:2 with linespoints title "Last offset"
 ```
 
-Run:
+Run from the directory containing `scripts/`. The plot needs gnuplot with PNG support.
 
 ```bash
-mkdir -p data
-./scripts/collect.sh   # run once
-# (add to cron: */1 * * * * /path/to/scripts/collect.sh)
-
-gnuplot -persist scripts/plot_offset.gp
+bash scripts/collect.sh
+# Repeat the collection command later, then plot the samples.
+gnuplot scripts/plot_offset.gp
 ```
-
----
 
 ## Why NTS?
 
-Some networks and ISPs throttle or filter traditional NTP queries to public pools. **NTS (Network Time Security)** adds TLS‑based key exchange (TCP/4460) and authenticated NTP and is increasingly preferred by providers like Cloudflare and Netnod.
+Network Time Security (NTS) lets chrony authenticate an independent network time source. It can provide a cross-check while GPS is healthy and a backup if the receiver loses lock. Client access to the Pi in this example uses ordinary NTP.
 
-* In practice, NTS gives you: integrity/authentication of the NTP exchange and sometimes more reliable upstream access.
-* Your LAN clients still talk plain NTP to the Pi (on your LAN), but the Pi can use NTS to its upstreams for assurance.
+For example, add this line to the Pi’s chrony configuration if you choose Netnod.
 
-> Reminder: Even with NTS, the time packets themselves still use UDP/123 after the initial TLS key exchange.
-
----
-
-## Example outputs (healthy system)
-
-**Pi (server):**
-
-```
-Reference ID    : 50505300 (PPS)
-Stratum         : 1
-Ref time (UTC)  : 2025-08-20 16:24:12
-System time     : 0.000000044 seconds slow of NTP time
-Last offset     : -0.000000018 seconds
-RMS offset      : 0.000000638 seconds
-Frequency       : 0.040 ppm slow
-Skew            : 0.001 ppm
+```conf
+server nts.netnod.se iburst nts
 ```
 
-**OPNsense (client):**
+NTS key exchange normally uses TCP 4460. The provider can return a different server and port for the authenticated time packets. Netnod uses **UDP 4123** for this step. Other services may use UDP 123. Check the provider’s requirements before configuring outbound access. [Netnod NTS instructions](https://www.netnod.se/netnod-time/how-to-use-nts)
 
-```
-     remote           refid      st t when poll reach   delay   offset  jitter
-==============================================================================
-*192.168.2.2    .PPS.            1 u   56   64  377    1.156   +0.047   0.031
+```bash
+sudo chronyc -N authdata
+sudo chronyc -n ntpdata
+chronyc -n sources -v
 ```
 
----
+Look for successful key exchange, authenticated replies and an increasing number of good samples across polls. Confirm that the network source remains selectable while PPS is preferred. Actual failover requires its own maintenance test.
 
 ## License
 
-MIT
-
----
+[MIT](LICENSE)
 
 ## Credits
 
-Thanks to the open‑source communities behind **chrony**, **gpsd**, and **OPNsense/FreeBSD**, and to NTS providers like **Cloudflare** and **Netnod** for reliable public services.
+Thanks to the maintainers of [chrony](https://chrony-project.org/), [GPSD](https://gpsd.gitlab.io/gpsd/), [OPNsense](https://opnsense.org/) and [TrueNAS](https://www.truenas.com/), and to the operators of public time services.

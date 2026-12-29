@@ -2,13 +2,13 @@
 
 Build a local NTP server with a Raspberry Pi, a satellite receiver, gpsd and chrony. The receiver sends the date and time over a serial connection. A separate pulse per second (PPS) marks the second boundary. gpsd pairs them and sends timestamped pulses to chrony.
 
-When chrony selects PPS, the Pi serves **Stratum 1** time. An OPNsense firewall or TrueNAS SCALE system that selects the Pi normally reports **Stratum 2**. Stratum describes the source hierarchy. A small offset on the Pi alone cannot establish the accuracy of a clock elsewhere on the network.
+When chrony selects PPS, the Pi serves Stratum 1 time. A network firewall or hypervisor system that selects the Pi normally reports Stratum 2. Stratum describes the source hierarchy. A small offset on the Pi alone cannot establish the accuracy of a clock elsewhere on the network.
 
 [Hardware](#hardware) · [Wiring](#wiring--environment) · [Pi setup](#raspberry-pi-os-setup) · [gpsd](#gpsd--pps) · [chrony](#chrony-configuration-pi) · [Network](#network--security) · [OPNsense](#opnsense-as-an-ntp-client) · [TrueNAS](#truenas-scale-as-an-ntp-client) · [Validation](#validation) · [Troubleshooting](#troubleshooting) · [Plots](#data-collection-scripts-csv--plots) · [NTS](#why-nts)
 
 ## Hardware
 
-The reference build uses a **Raspberry Pi 3 Model B**, UART serial data and a dedicated GPIO pulse input. Before buying a receiver, check its pinout for **both** a serial transmit pin and a usable PPS output. A satellite fix or a blinking LED alone cannot confirm that the Pi receives pulses.
+The reference build used a Raspberry Pi 3 Model B, UART serial data and a dedicated GPIO pulse input. Before buying a receiver, check the pinout for both a serial transmit pin and a usable PPS output. A satellite fix or a blinking LED alone cannot confirm that the Pi receives pulses.
 
 | Part | What to check |
 | --- | --- |
